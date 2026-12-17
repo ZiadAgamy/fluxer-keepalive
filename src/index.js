@@ -16,6 +16,7 @@ let sequence = null;
 let sessionId = null;
 let reconnectDelay = 5000;
 let intentionalClose = false;
+let awaitingAck = false;
 
 function log(message) {
   console.log(`[KeepAlive] ${new Date().toISOString()} ${message}`);
@@ -26,6 +27,8 @@ function stopHeartbeat() {
     clearInterval(heartbeat);
     heartbeat = null;
   }
+
+  awaitingAck = false;
 }
 
 function send(op, data) {
@@ -34,12 +37,35 @@ function send(op, data) {
   }
 }
 
+function startHeartbeat(interval) {
+  stopHeartbeat();
+
+  const beat = () => {
+    if (awaitingAck) {
+      log('No heartbeat acknowledgement. Closing the connection to force a reconnect.');
+
+      socket?.terminate();
+      return;
+    }
+
+    awaitingAck = true;
+    send(1, sequence);
+  };
+
+  heartbeat = setInterval(beat, interval);
+  beat();
+}
+
 function connect() {
+  if (socket && (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN)) {
+    return;
+  }
+
   stopHeartbeat();
 
   log('Connecting to Fluxer Gateway...');
 
-  socket = new WebSocket(GATEWAY_URL);
+  socket = new WebSocket(GATEWAY_URL, { handshakeTimeout: 15000 });
 
   socket.on('open', () => {
     log('Gateway connection established.');
@@ -60,15 +86,16 @@ function connect() {
 
     switch (packet.op) {
       case 10: {
-        const interval = packet.d.heartbeat_interval;
+        const interval = Number(packet.d?.heartbeat_interval);
 
-        stopHeartbeat();
+        if (!Number.isFinite(interval) || interval < 1000) {
+          log(`Invalid heartbeat interval (${packet.d?.heartbeat_interval}). Reconnecting.`);
 
-        heartbeat = setInterval(() => {
-          send(1, sequence);
-        }, interval);
+          socket.close();
+          return;
+        }
 
-        send(1, sequence);
+        startHeartbeat(interval);
 
         if (sessionId) {
           send(6, {
@@ -96,6 +123,7 @@ function connect() {
       }
 
       case 11:
+        awaitingAck = false;
         break;
 
       case 0:
@@ -141,6 +169,10 @@ function connect() {
 
   socket.on('error', (error) => {
     log(`WebSocket error: ${error.message}`);
+
+    if (!intentionalClose && socket.readyState === WebSocket.CLOSED) {
+      scheduleReconnect();
+    }
   });
 
   socket.on('close', (code) => {
@@ -151,7 +183,9 @@ function connect() {
     if (intentionalClose) return;
 
     if ([4004, 4012].includes(code)) {
-      log('Authentication or protocol error. Check configuration.');
+      log('Authentication or protocol error. Check configuration. Exiting so pm2 reports the failure.');
+
+      setTimeout(() => process.exit(1), 5000);
       return;
     }
 
